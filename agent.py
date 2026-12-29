@@ -1,221 +1,261 @@
+"""
+agent.py
+========
+The LangGraph agent behind the chat. The language model decides which of three tools to
+call: the trained price model, sales statistics per region, or a search of the project
+report (RAG).
+"""
+
 import os
+import re
+from functools import lru_cache
+from typing import List, Literal, Optional
+
 import joblib
 import pandas as pd
-from typing import Literal
-from langchain_core.messages import SystemMessage
-from langchain_core.tools import tool
-from langchain_openai import OpenAIEmbeddings
 from langchain_community.vectorstores import FAISS
-from langchain_text_splitters import RecursiveCharacterTextSplitter
 from langchain_core.documents import Document
-from langgraph.graph import StateGraph, MessagesState, START, END
+from langchain_core.embeddings import Embeddings
+from langchain_core.messages import (
+    AIMessage,
+    AnyMessage,
+    HumanMessage,
+    SystemMessage,
+    ToolMessage,
+)
+from langchain_core.tools import tool
+from langchain_text_splitters import RecursiveCharacterTextSplitter
+from langgraph.graph import END, START, MessagesState, StateGraph
 from langgraph.prebuilt import ToolNode
+from sklearn.feature_extraction.text import TfidfVectorizer
 
-from llm_provider import get_openai_keys_from_env, invoke_with_pollinations_fallback
+from llm_provider import AIUnavailableError, invoke_with_tools
 
-# ---------------------------------------------------------------------------
-# Setup & Model Loading
-# ---------------------------------------------------------------------------
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 MODEL_PATH = os.path.join(BASE_DIR, "models", "best_model.pkl")
-# Use the uncleaned dataset for market statistics if needed.
 DATASET_PATH = os.path.join(BASE_DIR, "data", "melbourne_housing.csv")
+REPORT_DIR = os.path.join(BASE_DIR, "report")
 
-try:
-    _model = joblib.load(MODEL_PATH)
-except Exception:
-    _model = None
+PropertyType = Literal["h", "u", "t"]
+Region = Literal[
+    "Northern Metropolitan",
+    "Western Metropolitan",
+    "Southern Metropolitan",
+    "Eastern Metropolitan",
+    "South-Eastern Metropolitan",
+    "Northern Victoria",
+    "Western Victoria",
+    "Eastern Victoria",
+]
+
+
+@lru_cache(maxsize=1)
+def _price_model():
+    return joblib.load(MODEL_PATH)
+
+
+@lru_cache(maxsize=1)
+def _sales() -> pd.DataFrame:
+    return pd.read_csv(DATASET_PATH, usecols=["Regionname", "Price", "Distance"])
+
 
 # ---------------------------------------------------------------------------
 # Tools
 # ---------------------------------------------------------------------------
 @tool
 def predict_property_price(
-    rooms: int, distance: float, bedroom2: int, bathroom: int, 
-    car: int, landsize: float, building_area: float, 
-    house_age: int, property_type: str, regionname: str
+    rooms: int,
+    property_type: PropertyType,
+    regionname: Region,
+    distance: Optional[float] = None,
+    bedroom2: Optional[int] = None,
+    bathroom: Optional[int] = None,
+    car: Optional[int] = None,
+    landsize: Optional[float] = None,
+    building_area: Optional[float] = None,
+    house_age: Optional[int] = None,
 ) -> str:
     """
-    Predicts the precise estimated price of a property in Melbourne based on its specific characteristics.
-    Always use this tool when the user asks for a price estimate for a property.
-    
+    Estimate the price of a Melbourne property with the trained Random Forest model.
+    Always use this tool for a price estimate. Leave out what the user did not say.
+
     Args:
-        rooms: Total number of rooms
-        distance: Distance from Melbourne CBD in kilometers (km)
-        bedroom2: Number of bedrooms (usually similar to rooms)
-        bathroom: Number of bathrooms
-        car: Number of parking/car spaces
-        landsize: Land size in square meters (m2)
-        building_area: Building interior area in square meters (m2)
-        house_age: Age of the property in years
-        property_type: Input MUST be exactly 'h' (house,cottage,villa, semi,terrace), 'u' (unit, duplex), or 't' (townhouse).
-        regionname: The region name (e.g. 'Northern Metropolitan', 'Southern Metropolitan', 'Eastern Metropolitan', 'Western Metropolitan', 'South-Eastern Metropolitan', 'Eastern Victoria', 'Northern Victoria', 'Western Victoria').
+        rooms: Number of rooms.
+        property_type: 'h' for a house, 'u' for a unit or apartment, 't' for a townhouse.
+        regionname: The region the property is in.
+        distance: Distance from the city centre in km.
+        bedroom2: Number of bedrooms.
+        bathroom: Number of bathrooms.
+        car: Number of car spaces.
+        landsize: Land size in square metres.
+        building_area: Building area in square metres.
+        house_age: Age of the building in years.
     """
-    if _model is None:
-        return "Error: Machine Learning model not loaded. Please ensure the model is trained."
-    
-    input_df = pd.DataFrame([{
+    features = {
         "Rooms": rooms,
         "Distance": distance,
-        "Bedroom2": bedroom2,
+        "Bedroom2": rooms if bedroom2 is None else bedroom2,
         "Bathroom": bathroom,
         "Car": car,
         "Landsize": landsize,
         "BuildingArea": building_area,
         "HouseAge": house_age,
-        "Type": property_type,
-        "Regionname": regionname,
-    }])
-    
-    try:
-        prediction = _model.predict(input_df)[0]
-        prediction = max(prediction, 0)
-        return f"Tool Output: The predicted property price is ${prediction:,.0f} AUD. Please present this nicely to the user."
-    except Exception as e:
-        return f"Tool Error predicting price: {str(e)}"
+    }
+    # The pipeline fills missing numbers with the median of its training data.
+    row = pd.DataFrame([features]).astype(float)
+    row["Type"] = property_type
+    row["Regionname"] = regionname
+    price = max(float(_price_model().predict(row)[0]), 0)
+
+    unknown = {
+        "distance": distance,
+        "bathrooms": bathroom,
+        "car spaces": car,
+        "land size": landsize,
+        "building area": building_area,
+        "age": house_age,
+    }
+    missing = [name for name, value in unknown.items() if value is None]
+    assumed = (
+        f" Not given, so typical values were used: {', '.join(missing)}."
+        if missing
+        else ""
+    )
+    return f"Estimated price: ${price:,.0f} AUD.{assumed}"
+
 
 @tool
-def get_market_statistics(regionname: str) -> str:
+def get_market_statistics(regionname: Region) -> str:
     """
-    Retrieves aggregated market statistics for a specific region in Melbourne.
-    Use this to give macro-level context or answer questions about general market trends in a region.
-    Args:
-        regionname: The specific region to query (e.g., 'Southern Metropolitan', 'Northern Metropolitan').
+    Number of sales, average and median price, and average distance from the city centre
+    for one region, from 13,580 sales in 2016 and 2017.
     """
-    if not os.path.exists(DATASET_PATH):
-        return f"Tool Error: Unable to fetch statistics. Dataset not found at {DATASET_PATH}."
-    
-    try:
-        df = pd.read_csv(DATASET_PATH)
-        region_data = df[df['Regionname'] == regionname]
-        if region_data.empty:
-            return f"No historical market data found for region: {regionname}. Please check the region name."
-        
-        avg_price = region_data['Price'].mean()
-        avg_distance = region_data['Distance'].mean()
-        count = len(region_data)
-        
-        return (f"Market Statistics for {regionname}:\n"
-                f"- Number of historical property sales on record: {count}\n"
-                f"- Average Sale Price: ${avg_price:,.0f} AUD\n"
-                f"- Average Distance to CBD: {avg_distance:.1f} km\n")
-    except Exception as e:
-        return f"Error computing market statistics: {str(e)}"
+    sales = _sales()
+    region = sales[sales["Regionname"] == regionname]
+    if region.empty:
+        return f"No sales are recorded for {regionname}."
+    return (
+        f"{regionname}: {len(region):,} sales, "
+        f"average price ${region['Price'].mean():,.0f} AUD, "
+        f"median price ${region['Price'].median():,.0f} AUD, "
+        f"on average {region['Distance'].mean():.1f} km from the city centre."
+    )
 
-# ---------------------------------------------------------------------------
-# RAG Setup & Tool
-# ---------------------------------------------------------------------------
-VECTOR_DB_PATH = os.path.join(BASE_DIR, "vector_db")
-_vector_store = None
 
-def get_vector_store():
-    global _vector_store
-    if _vector_store is not None:
-        return _vector_store
-    
-    openai_keys = get_openai_keys_from_env()
-    if not openai_keys:
-        return None
-        
-    embeddings = OpenAIEmbeddings(api_key=openai_keys[0], model="text-embedding-3-small")
-    if os.path.exists(VECTOR_DB_PATH):
-        try:
-            _vector_store = FAISS.load_local(VECTOR_DB_PATH, embeddings, allow_dangerous_deserialization=True)
-            return _vector_store
-        except Exception:
-            pass # fallback to recreate
-    
-    docs = []
-    report_dir = os.path.join(BASE_DIR, "report")
-    if os.path.exists(report_dir):
-        for root, _, files in os.walk(report_dir):
-            for file in files:
-                if file.endswith(".md"):
-                    file_path = os.path.join(root, file)
-                    with open(file_path, "r", encoding="utf-8") as f:
-                        docs.append(Document(page_content=f.read(), metadata={"source": file}))
-    
-    if not docs:
-        return None
-        
-    text_splitter = RecursiveCharacterTextSplitter(chunk_size=1000, chunk_overlap=200)
-    splits = text_splitter.split_documents(docs)
-    _vector_store = FAISS.from_documents(splits, embeddings)
-    _vector_store.save_local(VECTOR_DB_PATH)
-    return _vector_store
+class TfidfEmbeddings(Embeddings):
+    """Word-frequency vectors. Enough for a short report, and free: no key, no download."""
+
+    def __init__(self, texts: List[str]):
+        self._vectorizer = TfidfVectorizer(stop_words="english", sublinear_tf=True)
+        self._vectorizer.fit(texts)
+
+    def embed_documents(self, texts: List[str]) -> List[List[float]]:
+        return self._vectorizer.transform(texts).toarray().tolist()
+
+    def embed_query(self, text: str) -> List[float]:
+        return self.embed_documents([text])[0]
+
+
+@lru_cache(maxsize=1)
+def _report_index() -> FAISS:
+    documents = []
+    for name in sorted(os.listdir(REPORT_DIR)):
+        if name.endswith(".md"):
+            with open(os.path.join(REPORT_DIR, name), encoding="utf-8") as file:
+                documents.append(
+                    Document(page_content=file.read(), metadata={"source": name})
+                )
+    splitter = RecursiveCharacterTextSplitter(chunk_size=900, chunk_overlap=150)
+    chunks = splitter.split_documents(documents)
+    embeddings = TfidfEmbeddings([chunk.page_content for chunk in chunks])
+    return FAISS.from_documents(chunks, embeddings)
+
 
 @tool
 def search_knowledge_base(query: str) -> str:
     """
-    Searches the project's knowledge base (documentation, mathematical methodology, metrics) 
-    using Retrieval-Augmented Generation (RAG). 
-    Use this to answer questions about the project's architecture, models, performance, or methodology.
+    Search the project report for how the price model was built and how well it performs:
+    data, preprocessing, algorithms, R2, MAE and RMSE.
     """
-    vs = get_vector_store()
-    if vs is None:
-        return (
-            "RAG knowledge base is disabled (no embeddings provider configured). "
-            "Configure embeddings to enable knowledge base search."
-        )
-    docs = vs.similarity_search(query, k=3)
-    if not docs:
-        return "No relevant information found in the knowledge base."
-    return "\n\n".join([f"Source ({d.metadata.get('source', 'unknown')}):\n{d.page_content}" for d in docs])
+    chunks = _report_index().similarity_search(query, k=3)
+    return "\n\n".join(
+        f"[{chunk.metadata['source']}]\n{chunk.page_content}" for chunk in chunks
+    )
 
-# Define the tools array
-tools = [predict_property_price, get_market_statistics, search_knowledge_base]
+
+TOOLS = [predict_property_price, get_market_statistics, search_knowledge_base]
+
+SYSTEM_PROMPT = SystemMessage(content="""\
+You are Melbourne EstateAI, an assistant for property prices in Melbourne, Australia.
+
+Your tools:
+- predict_property_price for every price estimate. Never state an estimate of your own.
+- get_market_statistics for questions about prices or sales in a region.
+- search_knowledge_base for questions about how you or the price model work.
+
+For an estimate you need the number of rooms, the type and the region. If the user names a
+suburb, use the region it is in and say which one you used. If one of the three is missing
+and cannot be worked out, ask for it. Leave out everything else the user did not mention,
+and say in your answer which values were assumed.
+
+Use only numbers that a tool returned. Prices are in Australian dollars and are based on
+sales from 2016 and 2017, so today's prices are likely to be higher. Say so when you give
+an estimate. Answer in a few short sentences.""")
+
+
+CORRECTION = SystemMessage(
+    content="Call a tool first. No tool has returned that price."
+)
+AMOUNT = re.compile(r"\$\s?\d[\d,.]*")
+
+
+def _invents_a_price(answer: AIMessage, messages: List[AnyMessage]) -> bool:
+    """Whether it names a price although no tool was used for this question."""
+    if answer.tool_calls:
+        return False
+    for message in reversed(messages):
+        if isinstance(message, ToolMessage):
+            return False
+        if isinstance(message, HumanMessage):
+            break
+    known = " ".join(str(message.content) for message in messages)
+    amounts = (amount.rstrip(".,") for amount in AMOUNT.findall(str(answer.content)))
+    return any(amount not in known for amount in amounts)
+
 
 # ---------------------------------------------------------------------------
-# LangGraph Workflow Definition
+# Graph
 # ---------------------------------------------------------------------------
 def build_langgraph_agent():
-    """
-    Constructs and returns the LangGraph application.
-    """
-    # 2. System prompt
-    sys_msg = SystemMessage(content=(
-        "You are 'Melbourne EstateAI', an expert real estate agent and predictive assistant built with LangGraph. "
-        "You can answer user questions about Melbourne real estate, perform price predictions, AND answer queries about your own system architecture, ML models, evaluation metrics (R2, MAE, RMSE), and methodology. "
-        "If a user asks about how you work, use the search_knowledge_base tool to retrieve accurate information from the project reports. "
-        "When a user asks for a property estimate, try to gather required parameters if they are missing (e.g. rooms, distance, type, region), "
-        "but if they provide a rough description, make reasonable assumptions for missing features (like 1 bathroom for 2 beds, distance=15, landsize=400, etc.) "
-        "just so you can provide an estimate using predict_property_price, specifying what you assumed. "
-        "Important Mapping for property_type: 'h' for house/villa, 'u' for unit/apartment, 't' for townhouse. "
-        "Be polite, professional, and explain your reasoning clearly."
-    ))
+    """The compiled graph: agent -> tools -> agent, until no more tool is needed."""
 
-    # 3. Define Graph Nodes
-    def chatbot_node(state: MessagesState):
+    def agent_node(state: MessagesState):
         messages = state["messages"]
-        # Inject system message safely
-        if not messages or not isinstance(messages[0], SystemMessage):
-            messages = [sys_msg] + messages
-        response = invoke_with_pollinations_fallback(messages=messages, tools=tools)
-        return {"messages": [response]}
-        
-    tool_node = ToolNode(tools=tools)
-    
-    # 4. Define Edge Logic
-    def should_continue(state: MessagesState) -> Literal["tools", "__end__"]:
-        messages = state["messages"]
-        last_message = messages[-1]
-        if last_message.tool_calls:
-            return "tools"
-        return "__end__"
-        
-    # 5. Build StateGraph
-    workflow = StateGraph(MessagesState)
-    
-    # Add nodes
-    workflow.add_node("agent", chatbot_node)
-    workflow.add_node("tools", tool_node)
-    
-    # Add edges
-    workflow.add_edge(START, "agent")
-    workflow.add_conditional_edges("agent", should_continue, {"tools": "tools", "__end__": END})
-    workflow.add_edge("tools", "agent")
-    
-    # Compile Graph
-    agent_app = workflow.compile()
-    
-    return agent_app
+        try:
+            answer = invoke_with_tools([SYSTEM_PROMPT, *messages], TOOLS)
+            if _invents_a_price(answer, messages):
+                answer = invoke_with_tools(
+                    [SYSTEM_PROMPT, *messages, CORRECTION], TOOLS
+                )
+                if _invents_a_price(answer, messages):
+                    answer = AIMessage(
+                        content="I could not work out a reliable price for that. Please "
+                        "give the number of rooms, the type and the region."
+                    )
+        except AIUnavailableError:
+            if not isinstance(messages[-1], ToolMessage):
+                raise
+            # The result is there already, only the wording is missing.
+            answer = AIMessage(content=str(messages[-1].content))
+        return {"messages": [answer]}
+
+    def next_step(state: MessagesState) -> Literal["tools", "__end__"]:
+        return "tools" if state["messages"][-1].tool_calls else END
+
+    graph = StateGraph(MessagesState)
+    graph.add_node("agent", agent_node)
+    graph.add_node("tools", ToolNode(TOOLS))
+    graph.add_edge(START, "agent")
+    graph.add_conditional_edges("agent", next_step)
+    graph.add_edge("tools", "agent")
+    return graph.compile()

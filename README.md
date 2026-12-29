@@ -2,13 +2,19 @@
 
 **Project 9 — Capstone Project**
 
-A modular machine learning system that predicts Melbourne property prices using classical ML models (Scikit-Learn), enhanced by an **Agentic AI & GenAI RAG Application** built with LangChain.
+A modular machine learning system that predicts Melbourne property prices using classical ML models (Scikit-Learn), with a **LangGraph agent** that answers questions with the model's own numbers.
 
-## 🌟 New Agentic Features
-This project now features an integrated AI Assistant that can:
-- **RAG Capability**: Perform vector similarity search using FAISS against the Capstone Report (`report/GenAI Capstone Project.pdf`).
-- **LangChain Tool Calling**: The agent acts as an autonomous assistant using `create_tool_calling_agent`.
-- **Model as a Tool**: The agent is equipped with a `predict_property_price` tool. It can seamlessly extract property features from natural language and query the local Scikit-Learn pipeline to estimate property prices.
+## 🌟 The AI agent
+
+The chat is a **LangGraph agent**. A language model reads the question and decides which of three tools to call:
+
+| Tool | What it does |
+|------|--------------|
+| `predict_property_price` | Runs the trained Random Forest model and says which values it had to assume |
+| `get_market_statistics` | Number of sales, average and median price of a region, from the dataset |
+| `search_knowledge_base` | RAG: searches the project report with a FAISS index |
+
+Every answer shows its source. A price given without using a tool is rejected in code, not only by the prompt.
 
 ---
 
@@ -16,21 +22,16 @@ This project now features an integrated AI Assistant that can:
 
 ```
 GenAI/
-├── data/
-│   ├── melbourne_housing.csv    # Dataset (13,581 rows)
-│   └── faiss_index/             # Auto-generated Vector Store (RAG)
-├── models/
-│   ├── best_model.pkl           # Trained model pipeline (auto-generated)
-│   └── model_metadata.json      # Feature list & metrics (auto-generated)
-├── report/
-│   └── GenAI Capstone Project.pdf # Reference PDF for Vector Search
-├── rag_agent.py                 # LangChain Agent and Tool logic
-├── data_preprocessing.py        # Data loading, feature engineering, sklearn pipeline
-├── train_model.py               # Model training, evaluation & persistence
-├── app.py                       # Streamlit web application & AI Chat
-├── requirements.txt             # Python dependencies
-├── .env.example                 # Environment variables template
-└── README.md                    # This file
+├── app.py                  # Streamlit app: manual prediction and chat
+├── ai_chat.py              # Connects the chat to the agent
+├── agent.py                # LangGraph agent and its three tools
+├── llm_provider.py         # Language models, tried in order
+├── data_preprocessing.py   # Data loading, features, scikit-learn pipeline
+├── train_model.py          # Training and evaluation
+├── data/                   # Melbourne housing sales (13,580 rows)
+├── models/                 # Trained pipeline and its scores
+├── report/                 # Capstone report
+└── tests/                  # Tests of the tools and the agent
 ```
 
 ---
@@ -39,25 +40,19 @@ GenAI/
 
 ### 1. Install Dependencies
 
-You must install traditional ML tools alongside GenAI capabilities.
-
 ```bash
 pip install -r requirements.txt
 ```
 
-### 2. Setup your Environment
+### 2. Add a key for the chat
 
-Copy `.env.example` to a `.env` file and insert your keys:
+Create a free key at https://console.groq.com/keys and put it into a file named `.env`:
 
 ```bash
-cp .env.example .env
+GROQ_API_KEY=your_key
 ```
 
-Preferred setup:
-- `POLLINATIONS_API_KEY` (primary)
-- `OPENAI_API_KEYS` (fallback rotation, optional)
-
-This project may also use `GROQ_API_KEY` / `GEMINI_API_KEY` depending on the agent configuration in `rag_agent.py`.
+On Streamlit Community Cloud, add the same line under **Settings → Secrets**, with the key in quotes. `OPENROUTER_API_KEY` works as a fallback. The manual prediction needs no key.
 
 ### 3. Train the Model (Optional)
 
@@ -69,7 +64,7 @@ python train_model.py
 
 ### 4. Launch the Web App
 
-Start the Streamlit application. **Note: During the first launch, the Capstone PDF will be processed automatically and cached into a local FAISS database for lightning-fast retrieval.**
+Start the Streamlit application.
 
 ```bash
 streamlit run app.py
@@ -81,10 +76,21 @@ Open your browser at `http://localhost:8501`. You can flip between the **Manual 
 
 ## 🔬 Methodology
 
-### Agent Framework
-- **LLM**: Gemini 1.5 Flash (via `ChatGoogleGenerativeAI`) or GPT-3.5-Turbo (auto-detected via API Keys). 
-- **Embeddings**: Google Generative AI Embeddings or OpenAI Embeddings.
-- **Vector Database**: FAISS (Facebook AI Similarity Search) optimized for local CPU usage without external server dependencies.
+### Results
+
+80% of the 13,580 sales were used for training and 2,716 for testing.
+
+| Metric | Linear Regression | Random Forest |
+|--------|-------------------|---------------|
+| R² | 0.6005 | **0.7710** |
+| MAE | $274,766 | **$187,162** |
+| RMSE | $398,362 | **$301,623** |
+
+### Agent
+
+- **Language model**: gpt-oss-120b on Groq, then gpt-oss-20b when the first is busy
+- **Report search**: TF-IDF vectors in a FAISS index, so that no paid embedding service is needed
+- **Tests**: `python -m pytest`
 
 ### Scikit-Learn Pipeline
 | Step | Numerical Features | Categorical Features |
@@ -96,9 +102,8 @@ Open your browser at `http://localhost:8501`. You can flip between the **Manual 
 
 ## 🛠️ Tech Stack
 
-- **LangChain** — LLMs, Prompts, Agents, Tools, RAG
-- **FAISS** — Local Vector Search indexing
-- **PyPDF** — Document parsing
+- **LangGraph / LangChain** — agent and tools
+- **FAISS** — vector search in the report
 - **Scikit-Learn** — ML pipelines, models, preprocessing
 - **Pandas / NumPy** — Data manipulation
 - **Streamlit** — Interactive UI tabs and Chat

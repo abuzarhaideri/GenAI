@@ -17,13 +17,18 @@ from sklearn.impute import SimpleImputer
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import OneHotEncoder, StandardScaler
 
-
 # ---------------------------------------------------------------------------
 # Feature definitions
 
 NUMERICAL_FEATURES = [
-    "Rooms", "Distance", "Bedroom2", "Bathroom",
-    "Car", "Landsize", "BuildingArea", "HouseAge",
+    "Rooms",
+    "Distance",
+    "Bedroom2",
+    "Bathroom",
+    "Car",
+    "Landsize",
+    "BuildingArea",
+    "HouseAge",
 ]
 
 CATEGORICAL_FEATURES = ["Type", "Regionname"]
@@ -31,8 +36,8 @@ CATEGORICAL_FEATURES = ["Type", "Regionname"]
 TARGET = "Price"
 
 
-
 # Data loading & feature engineering
+
 
 def load_and_prepare_data(data_path: Optional[str] = None):
     """
@@ -78,7 +83,6 @@ def load_and_prepare_data(data_path: Optional[str] = None):
     return X, y, preprocessor
 
 
-
 # Preprocessing pipeline
 # ---------------------------------------------------------------------------
 def get_preprocessor() -> ColumnTransformer:
@@ -92,15 +96,19 @@ def get_preprocessor() -> ColumnTransformer:
     -------
     preprocessor : sklearn ColumnTransformer
     """
-    numerical_pipeline = Pipeline(steps=[
-        ("imputer", SimpleImputer(strategy="median")),
-        ("scaler", StandardScaler()),
-    ])
+    numerical_pipeline = Pipeline(
+        steps=[
+            ("imputer", SimpleImputer(strategy="median")),
+            ("scaler", StandardScaler()),
+        ]
+    )
 
-    categorical_pipeline = Pipeline(steps=[
-        ("imputer", SimpleImputer(strategy="most_frequent")),
-        ("encoder", OneHotEncoder(handle_unknown="ignore", sparse_output=False)),
-    ])
+    categorical_pipeline = Pipeline(
+        steps=[
+            ("imputer", SimpleImputer(strategy="most_frequent")),
+            ("encoder", OneHotEncoder(handle_unknown="ignore", sparse_output=False)),
+        ]
+    )
 
     preprocessor = ColumnTransformer(
         transformers=[
@@ -111,7 +119,6 @@ def get_preprocessor() -> ColumnTransformer:
     )
 
     return preprocessor
-
 
 
 # Convenience: quick sanity check

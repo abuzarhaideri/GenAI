@@ -24,9 +24,8 @@ from data_preprocessing import (
     load_and_prepare_data,
 )
 
-
-
 # Evaluation helper
+
 
 def evaluate_model(name: str, pipeline: Pipeline, X_test, y_test) -> dict:
     """
@@ -50,8 +49,8 @@ def evaluate_model(name: str, pipeline: Pipeline, X_test, y_test) -> dict:
     """
     y_pred = pipeline.predict(X_test)
 
-    r2   = r2_score(y_test, y_pred)
-    mae  = mean_absolute_error(y_test, y_pred)
+    r2 = r2_score(y_test, y_pred)
+    mae = mean_absolute_error(y_test, y_pred)
     rmse = np.sqrt(mean_squared_error(y_test, y_pred))
 
     print(f"\n{'=' * 50}")
@@ -65,8 +64,8 @@ def evaluate_model(name: str, pipeline: Pipeline, X_test, y_test) -> dict:
     return {"r2": r2, "mae": mae, "rmse": rmse}
 
 
-
 # Main training routine
+
 
 def main():
     # 1. Load data
@@ -81,7 +80,7 @@ def main():
     print(f"  Train size   : {X_train.shape[0]}")
     print(f"  Test size    : {X_test.shape[0]}")
 
-    # 3. Build pipelines 
+    # 3. Build pipelines
     models = {
         "Linear Regression": LinearRegression(),
         "Random Forest Regressor": RandomForestRegressor(
@@ -93,10 +92,12 @@ def main():
     fitted_pipelines = {}
 
     for name, regressor in models.items():
-        pipe = Pipeline(steps=[
-            ("preprocessor", preprocessor),
-            ("regressor", regressor),
-        ])
+        pipe = Pipeline(
+            steps=[
+                ("preprocessor", preprocessor),
+                ("regressor", regressor),
+            ]
+        )
         print(f"\nTraining {name} …")
         pipe.fit(X_train, y_train)
 
@@ -104,7 +105,7 @@ def main():
         results[name] = metrics
         fitted_pipelines[name] = pipe
 
-    # 4. Select the best model (by R²) 
+    # 4. Select the best model (by R²)
     best_name = max(results, key=lambda k: results[k]["r2"])
     best_pipeline = fitted_pipelines[best_name]
     print(f"\n★  Best model: {best_name} (R² = {results[best_name]['r2']:.4f})")
@@ -123,8 +124,7 @@ def main():
         "numerical_features": NUMERICAL_FEATURES,
         "categorical_features": CATEGORICAL_FEATURES,
         "metrics": {
-            name: {k: round(v, 4) for k, v in m.items()}
-            for name, m in results.items()
+            name: {k: round(v, 4) for k, v in m.items()} for name, m in results.items()
         },
     }
     meta_path = os.path.join(models_dir, "model_metadata.json")
