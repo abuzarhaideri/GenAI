@@ -182,7 +182,8 @@ TYPE_CHOICES = {"House": "h", "Townhouse": "t", "Unit/Apartment": "u"}
 # ---------------------------------------------------------------------------
 def show_message(message):
     # Unescaped, two dollar signs would turn the text between them into a formula.
-    st.markdown(message["content"].replace("$", "\\$"))
+    text = message["content"].replace("$R^2$", "R²")
+    st.markdown(text.replace("$", "\\$"))
     if tools := message.get("tools"):
         st.caption("Source: " + ", ".join(TOOL_LABELS.get(t, t) for t in tools))
 

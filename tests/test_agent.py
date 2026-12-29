@@ -49,8 +49,32 @@ def test_price_tool_uses_the_trained_model():
 
 def test_price_tool_says_what_was_assumed():
     answer = agent.predict_property_price.invoke({**HOUSE, "bathroom": 2})
-    assert "typical values were used: distance, car spaces" in answer
+    assert "values of all of Melbourne were used: distance, car spaces" in answer
     assert "bathrooms" not in answer
+
+
+def test_region_and_distance_come_from_the_suburb():
+    house = {"rooms": 3, "property_type": "h"}
+    answer = agent.predict_property_price.invoke({**house, "suburb": " richmond"})
+    assert "(Richmond, Northern Metropolitan, 2.6 km from the city)" in answer
+    # A wrong guess of the region does not matter.
+    wrong = {**house, "suburb": "Richmond", "regionname": "Eastern Metropolitan"}
+    assert price_in(agent.predict_property_price.invoke(wrong)) == price_in(answer)
+
+
+def test_missing_details_are_typical_for_the_suburb():
+    # 86 such houses were sold, for 1.36 million in the middle.
+    house = {"rooms": 3, "property_type": "h", "suburb": "Richmond"}
+    answer = agent.predict_property_price.invoke(house)
+    assert "similar properties in the suburb" in answer
+    assert 1_150_000 < price_in(answer) < 1_600_000
+
+
+def test_unknown_or_missing_places_are_asked_for():
+    house = {"rooms": 3, "property_type": "h"}
+    unknown = agent.predict_property_price.invoke({**house, "suburb": "Atlantis"})
+    assert "Ask the user for the region" in unknown
+    assert "Ask the user for it" in agent.predict_property_price.invoke(house)
 
 
 def test_statistics_cover_the_whole_region():

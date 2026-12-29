@@ -36,6 +36,16 @@ MODEL_PATH = os.path.join(BASE_DIR, "models", "best_model.pkl")
 DATASET_PATH = os.path.join(BASE_DIR, "data", "melbourne_housing.csv")
 REPORT_DIR = os.path.join(BASE_DIR, "report")
 
+# Optional details of a property, and what they are called in an answer.
+DETAILS = {
+    "Bathroom": "bathrooms",
+    "Car": "car spaces",
+    "Landsize": "land size",
+    "BuildingArea": "building area",
+    "HouseAge": "age",
+}
+MIN_SIMILAR = 5
+
 PropertyType = Literal["h", "u", "t"]
 Region = Literal[
     "Northern Metropolitan",
@@ -56,7 +66,35 @@ def _price_model():
 
 @lru_cache(maxsize=1)
 def _sales() -> pd.DataFrame:
-    return pd.read_csv(DATASET_PATH, usecols=["Regionname", "Price", "Distance"])
+    sales = pd.read_csv(DATASET_PATH)
+    sold = pd.to_datetime(sales["Date"], dayfirst=True)
+    sales["HouseAge"] = sold.dt.year - sales["YearBuilt"]
+    sales["Place"] = sales["Suburb"].str.strip().str.lower()
+    return sales
+
+
+@lru_cache(maxsize=1)
+def _suburbs() -> pd.DataFrame:
+    """The usual region and distance of every suburb, by its name in lower case."""
+    sales = _sales().dropna(subset=["Regionname"])
+    return sales.groupby("Place").agg(
+        Regionname=("Regionname", lambda regions: regions.mode()[0]),
+        Distance=("Distance", "median"),
+    )
+
+
+def _typical(place: str, property_type: str, rooms: int) -> dict:
+    """
+    Median details of similar properties in a suburb: a house in the centre has far less
+    land than the median of the whole city, which the pipeline would use.
+    """
+    sales = _sales()
+    same_type = sales[(sales["Place"] == place) & (sales["Type"] == property_type)]
+    same_size = same_type[same_type["Rooms"] == rooms]
+    similar = same_size if len(same_size) >= MIN_SIMILAR else same_type
+    if len(similar) < MIN_SIMILAR:
+        return {}
+    return similar[list(DETAILS)].median().dropna().to_dict()
 
 
 # ---------------------------------------------------------------------------
@@ -66,7 +104,8 @@ def _sales() -> pd.DataFrame:
 def predict_property_price(
     rooms: int,
     property_type: PropertyType,
-    regionname: Region,
+    suburb: Optional[str] = None,
+    regionname: Optional[Region] = None,
     distance: Optional[float] = None,
     bedroom2: Optional[int] = None,
     bathroom: Optional[int] = None,
@@ -82,8 +121,9 @@ def predict_property_price(
     Args:
         rooms: Number of rooms.
         property_type: 'h' for a house, 'u' for a unit or apartment, 't' for a townhouse.
-        regionname: The region the property is in.
-        distance: Distance from the city centre in km.
+        suburb: Name of the suburb. Its region and distance are looked up in the data.
+        regionname: The region, only when the user names a region and no suburb.
+        distance: Distance from the city centre in km, only when the user gives it.
         bedroom2: Number of bedrooms.
         bathroom: Number of bathrooms.
         car: Number of car spaces.
@@ -91,37 +131,54 @@ def predict_property_price(
         building_area: Building area in square metres.
         house_age: Age of the building in years.
     """
-    features = {
-        "Rooms": rooms,
-        "Distance": distance,
-        "Bedroom2": rooms if bedroom2 is None else bedroom2,
+    place = regionname
+    typical = {}
+    if suburb:
+        name = suburb.strip().lower()
+        if name in _suburbs().index:
+            known = _suburbs().loc[name]
+            regionname = known["Regionname"]
+            typical = _typical(name, property_type, rooms)
+            distance = float(known["Distance"]) if distance is None else distance
+            place = (
+                f"{suburb.strip().title()}, {regionname}, {distance:g} km from the city"
+            )
+        elif regionname is None:
+            return f"No sales are recorded for {suburb}. Ask the user for the region."
+    if regionname is None:
+        return "The suburb or the region is missing. Ask the user for it."
+
+    given = {
         "Bathroom": bathroom,
         "Car": car,
         "Landsize": landsize,
         "BuildingArea": building_area,
         "HouseAge": house_age,
     }
-    # The pipeline fills missing numbers with the median of its training data.
+    missing = [name for name, value in given.items() if value is None]
+    features = {
+        **given,
+        **{name: typical.get(name) for name in missing},
+        "Rooms": rooms,
+        "Bedroom2": rooms if bedroom2 is None else bedroom2,
+        "Distance": distance,
+    }
+    # The pipeline fills what is still missing with the median of its training data.
     row = pd.DataFrame([features]).astype(float)
     row["Type"] = property_type
     row["Regionname"] = regionname
     price = max(float(_price_model().predict(row)[0]), 0)
 
-    unknown = {
-        "distance": distance,
-        "bathrooms": bathroom,
-        "car spaces": car,
-        "land size": landsize,
-        "building area": building_area,
-        "age": house_age,
-    }
-    missing = [name for name, value in unknown.items() if value is None]
-    assumed = (
-        f" Not given, so typical values were used: {', '.join(missing)}."
-        if missing
+    assumed = [DETAILS[name] for name in missing]
+    if distance is None:
+        assumed.insert(0, "distance")
+    source = "similar properties in the suburb" if typical else "all of Melbourne"
+    note = (
+        f" Not given, so typical values of {source} were used: {', '.join(assumed)}."
+        if assumed
         else ""
     )
-    return f"Estimated price: ${price:,.0f} AUD.{assumed}"
+    return f"Estimated price: ${price:,.0f} AUD ({place}).{note}"
 
 
 @tool
@@ -193,9 +250,8 @@ Your tools:
 - get_market_statistics for questions about prices or sales in a region.
 - search_knowledge_base for questions about how you or the price model work.
 
-For an estimate you need the number of rooms, the type and the region. If the user names a
-suburb, use the region it is in and say which one you used. If one of the three is missing
-and cannot be worked out, ask for it. Leave out everything else the user did not mention,
+For an estimate you need the number of rooms, the type, and the suburb or region. Pass a
+suburb on as it is; never guess its region. If one of the three is missing, ask for it. Leave out everything else the user did not mention,
 and say in your answer which values were assumed.
 
 Use only numbers that a tool returned. Prices are in Australian dollars and are based on
@@ -240,7 +296,7 @@ def build_langgraph_agent():
                 if _invents_a_price(answer, messages):
                     answer = AIMessage(
                         content="I could not work out a reliable price for that. Please "
-                        "give the number of rooms, the type and the region."
+                        "give the number of rooms, the type and the suburb."
                     )
         except AIUnavailableError:
             if not isinstance(messages[-1], ToolMessage):
